@@ -42,7 +42,7 @@ static mqd_t create_queue(const char *name, size_t message_size)
         .mq_msgsize = (long)message_size
     };
 
-    mqd_t queue = mq_open(name, O_CREAT | O_RDONLY, 0666, &attr);
+    mqd_t queue = mq_open(name, O_CREAT | O_RDONLY | O_NONBLOCK, 0666, &attr);
     if (queue == (mqd_t)-1)
         perror(name);
 
@@ -116,23 +116,59 @@ static int receive_sample(mqd_t queue, void *data, size_t size,
                           unsigned int *priority)
 {
     if (stop_requested)
-        return 0;
+        return -1;
 
     ssize_t received = mq_receive(queue, data, size, priority);
 
     if (stop_requested)
-        return 0;
+        return -1;
 
     if (received == -1) {
+        if (errno == EAGAIN)
+            return 0;
+
         perror("mq_receive");
-        return 0;
+        return -1;
     }
 
     if (received != (ssize_t)size) {
         fprintf(stderr, "Unexpected message size\n");
+        return -1;
+    }
+
+    return 1;
+}
+
+static int check_sensor_exit(pid_t *pid, const char *name)
+{
+    if (*pid <= 0)
+        return 0;
+
+    int status;
+    pid_t finished = waitpid(*pid, &status, WNOHANG);
+
+    if (finished == 0)
+        return 0;
+
+    if (finished == -1) {
+        if (errno == EINTR)
+            return 0;
+
+        perror("waitpid");
+        return -1;
+    }
+
+    if (WIFEXITED(status)) {
+        fprintf(stderr, "%s (PID %ld) exited with status %d\n",
+                name, (long)finished, WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+        fprintf(stderr, "%s (PID %ld) terminated by signal %d\n",
+                name, (long)finished, WTERMSIG(status));
+    } else {
         return 0;
     }
 
+    *pid = -1;
     return 1;
 }
 
@@ -140,45 +176,73 @@ void processing(void)
 {
 
     while(!stop_requested){
-      
+
+        if (check_sensor_exit(&mem_pid, "mem_sensor") < 0 ||
+            check_sensor_exit(&cpu_pid, "cpu_sensor") < 0 ||
+            check_sensor_exit(&proc_pid, "proc_sensor") < 0)
+            break;
+        
         MemData mem_data;
         unsigned int priority;
 
-       if (!receive_sample(mem_queue, &mem_data, sizeof(mem_data), &priority))
+        int mem_result = (mem_pid > 0)
+            ? receive_sample(mem_queue, &mem_data, sizeof(mem_data), &priority)
+            : 0;
+
+        if (mem_result < 0)
             break;
 
-        printf("=== Memory (PID %ld, Priority %u) ===\n",(long)mem_pid, priority);
-        printf("MemTotal: %ld kB\n", mem_data.mem_total);
-        printf("MemFree: %ld kB\n", mem_data.mem_free);
-        printf("MemAvailable: %ld kB\n", mem_data.mem_avail);
-        printf("SwapTotal: %ld kB\n", mem_data.swap_total);
-        printf("SwapFree: %ld kB\n", mem_data.swap_free);
+        if (mem_result == 1) {
+            printf("=== Memory (PID %ld, Priority %u) ===\n", (long)mem_pid, priority);
+            printf("MemTotal: %ld kB\n", mem_data.mem_total);
+            printf("MemFree: %ld kB\n", mem_data.mem_free);
+            printf("MemAvailable: %ld kB\n", mem_data.mem_avail);
+            printf("SwapTotal: %ld kB\n", mem_data.swap_total);
+            printf("SwapFree: %ld kB\n", mem_data.swap_free);
+        }
 
-
-
+  
         CpuData cpu_data;
 
-        if (!receive_sample(cpu_queue, &cpu_data, sizeof(cpu_data), &priority))
+        int cpu_result = (cpu_pid > 0)
+            ? receive_sample(cpu_queue, &cpu_data, sizeof(cpu_data), &priority)
+            : 0;
+
+
+        if (cpu_result < 0)
             break;
 
-        printf("\n=== CPU (PID %ld, Priority %u) ===\n",(long)cpu_pid, priority);
-        printf("1 min load: %.2f\n", cpu_data.load1);
-        printf("5 min load: %.2f\n", cpu_data.load5);
-        printf("15 min load: %.2f\n", cpu_data.load15);
+        if(cpu_result ==1){
+            printf("\n=== CPU (PID %ld, Priority %u) ===\n",(long)cpu_pid, priority);
+            printf("1 min load: %.2f\n", cpu_data.load1);
+            printf("5 min load: %.2f\n", cpu_data.load5);
+            printf("15 min load: %.2f\n", cpu_data.load15);
 
+        }    
+    
 
 
         ProcData proc_data;
 
-        if (!receive_sample(proc_queue, &proc_data, sizeof(proc_data), &priority))
+        int proc_result = (proc_pid > 0)
+            ? receive_sample(proc_queue, &proc_data, sizeof(proc_data), &priority)
+            : 0;
+
+        if (proc_result < 0)
             break;
 
-        printf("\n=== Processes (PID %ld, Priority %u) ===\n",(long)proc_pid, priority);
-        printf("Active processes: %d\n", proc_data.total_procs);
 
+        if (proc_result == 1){
+             printf("\n=== Processes (PID %ld, Priority %u) ===\n",(long)proc_pid, priority);
+             printf("Active processes: %d\n", proc_data.total_procs);
+        }
 
+        if (mem_result == 0 && cpu_result == 0 && proc_result == 0 &&
+            !stop_requested)
+            sleep(1);
 
     }
+
 }
 
 static void remove_queue(mqd_t queue, const char *name)

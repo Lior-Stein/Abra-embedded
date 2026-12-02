@@ -40,7 +40,7 @@ int main(void)
         return 1;
     }
 
-    mqd_t queue = mq_open(CPU_QUEUE_NAME, O_WRONLY);
+    mqd_t queue = mq_open(CPU_QUEUE_NAME, O_WRONLY | O_NONBLOCK);
     if (queue == (mqd_t)-1) {
         perror("mq_open " CPU_QUEUE_NAME);
         return 1;
@@ -68,7 +68,7 @@ int main(void)
 
         unsigned int priority = (data.load1 > 1.50) ? 10U : 1U;
 
-        if (mq_send(queue, (const char *)&data, sizeof(data), priority) == -1) {
+        if (mq_send(queue, (const char *)&data, sizeof(data), priority) == -1 && errno != EAGAIN) {
             if (errno == EINTR)
                 continue;
 

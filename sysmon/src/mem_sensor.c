@@ -57,7 +57,7 @@ int main(void)
         return 1;
     }
 
-    mqd_t queue = mq_open(MEM_QUEUE_NAME, O_WRONLY);
+    mqd_t queue = mq_open(MEM_QUEUE_NAME, O_WRONLY | O_NONBLOCK);
     if (queue == (mqd_t)-1) {
         perror("mq_open " MEM_QUEUE_NAME);
         return 1;
@@ -76,7 +76,7 @@ int main(void)
         if (stop_requested)
             break;
 
-        if (mq_send(queue, (const char *)&data, sizeof(data), 1) == -1) {
+        if (mq_send(queue, (const char *)&data, sizeof(data), 1) == -1 && errno != EAGAIN) {
             if (errno == EINTR)
                 continue;
 
