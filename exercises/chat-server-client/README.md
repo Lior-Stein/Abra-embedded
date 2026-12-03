@@ -11,8 +11,8 @@ A multi-client chat in C using a Unix domain socket at `/tmp/chat.sock`.
 The client requires the GNU Readline development package (`readline-devel` on Oracle Linux).
 
 ```bash
-gcc -Wall -Wextra chat-server.c -o chat-server
-gcc -Wall -Wextra chat-client.c -o chat-client -lreadline
+make 
+
 ```
 
 Run `./chat-server` in one terminal, then start `./chat-client Naor` and `./chat-client Dan` in two other terminals.
