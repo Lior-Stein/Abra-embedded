@@ -11,6 +11,8 @@
 #include <sys/wait.h>
 #include <mqueue.h>
 
+#define MAX_RESTART_ATTEMPTS 3U
+
 extern char **environ;
 static mqd_t mem_queue = (mqd_t)-1;
 static mqd_t cpu_queue = (mqd_t)-1;
@@ -172,16 +174,45 @@ static int check_sensor_exit(pid_t *pid, const char *name)
     return 1;
 }
 
-void processing(void)
+static int recover_sensor(pid_t *pid, const char *name, char *path,
+                          unsigned int *attempts)
 {
+    if (check_sensor_exit(pid, name) < 0)
+        return -1;
+
+    if (stop_requested || *pid > 0 || *attempts >= MAX_RESTART_ATTEMPTS)
+        return 0;
+
+    ++(*attempts);
+    fprintf(stderr, "%s: restart attempt %u/%u\n",
+            name, *attempts, MAX_RESTART_ATTEMPTS);
+
+    *pid = spawn_sensor(path);
+    return 0;
+}
+
+int processing(void)
+{
+    unsigned int mem_attempts = 0;
+    unsigned int cpu_attempts = 0;
+    unsigned int proc_attempts = 0;
 
     while(!stop_requested){
 
-        if (check_sensor_exit(&mem_pid, "mem_sensor") < 0 ||
-            check_sensor_exit(&cpu_pid, "cpu_sensor") < 0 ||
-            check_sensor_exit(&proc_pid, "proc_sensor") < 0)
+        if (recover_sensor(&mem_pid, "mem_sensor", "./bin/mem_sensor", &mem_attempts) < 0 ||
+            recover_sensor(&cpu_pid, "cpu_sensor", "./bin/cpu_sensor", &cpu_attempts) < 0 ||
+            recover_sensor(&proc_pid, "proc_sensor", "./bin/proc_sensor", &proc_attempts) < 0)
             break;
         
+        if (!stop_requested &&
+            mem_pid <= 0 && cpu_pid <= 0 && proc_pid <= 0 &&
+            mem_attempts >= MAX_RESTART_ATTEMPTS &&
+            cpu_attempts >= MAX_RESTART_ATTEMPTS &&
+            proc_attempts >= MAX_RESTART_ATTEMPTS) {
+            fprintf(stderr, "All sensors are down. Restart attempts exhausted.\n");
+            return 1;
+        }
+
         MemData mem_data;
         unsigned int priority;
 
@@ -242,6 +273,7 @@ void processing(void)
             sleep(1);
 
     }
+    return stop_requested ? 0 : 1;
 
 }
 
@@ -282,7 +314,7 @@ int main(void)
     int status = init();
 
     if (status == 0)
-        processing();
+        status = processing();
 
     teardown();
     return status;
