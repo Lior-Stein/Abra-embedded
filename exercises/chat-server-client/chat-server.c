@@ -11,6 +11,7 @@
 #define MAX_CLIENTS 5
 #define MAX_TEXT 256
 #define MAX_BROADCAST (2 * MAX_TEXT + 1)
+#define SEND_BUFFER_SIZE 4096
 
 static volatile sig_atomic_t stop_requested = 0;
 
@@ -24,9 +25,37 @@ struct client {
     char username[MAX_TEXT];
     char buffer[sizeof(int) + MAX_TEXT];
     size_t used;
+
+    char send_buffer[SEND_BUFFER_SIZE];
+    size_t send_used;
 };
 
-static void broadcast(struct pollfd fds[], const struct client clients[],
+static int send_pending(struct pollfd *pfd, struct client *client)
+{
+    while (client->send_used > 0) {
+        ssize_t n = send(pfd->fd, client->send_buffer, client->send_used,
+                         MSG_NOSIGNAL | MSG_DONTWAIT);
+
+        if (n > 0) {
+            client->send_used -= (size_t)n;
+            memmove(client->send_buffer, client->send_buffer + n,
+                    client->send_used);
+        } else if (n == -1 && errno == EINTR) {
+            continue;
+        } else if (n == -1 &&
+                   (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pfd->events |= POLLOUT;
+            return 0;
+        } else {
+            return -1;
+        }
+    }
+
+    pfd->events &= ~POLLOUT;
+    return 0;
+}
+
+static void broadcast(struct pollfd fds[], struct client clients[],
                       int sender, const char *text)
 {
     int length = (int)strlen(text) + 1;
@@ -43,12 +72,43 @@ static void broadcast(struct pollfd fds[], const struct client clients[],
         if (i == sender || fds[i].fd == -1 ||
             clients[i].username[0] == '\0')
             continue;
+        
+        struct client *client = &clients[i];
 
-        ssize_t sent = send(fds[i].fd, frame, frame_size,
-                            MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (sent != (ssize_t)frame_size)
-            shutdown(fds[i].fd, SHUT_RDWR);
+        if (frame_size > sizeof(client->send_buffer) - client->send_used) {
+            if (send_pending(&fds[i], client) == -1 ||
+                frame_size > sizeof(client->send_buffer) - client->send_used) {
+                shutdown(fds[i].fd, SHUT_RDWR);
+                continue;
+            }
+        }
+
+        memcpy(client->send_buffer + client->send_used, frame, frame_size);
+        client->send_used += frame_size;
+        fds[i].events |= POLLOUT;
+
+      
     }
+}
+
+
+static void disconnect_client(struct pollfd fds[], struct client clients[],
+                              int slot)
+{
+    char notice[MAX_TEXT] = "";
+
+    if (clients[slot].username[0] != '\0') {
+        snprintf(notice, sizeof(notice), "%.*s left",
+                 MAX_TEXT - (int)sizeof(" left"), clients[slot].username);
+    }
+
+    printf("Client disconnected (fd=%d)\n", fds[slot].fd);
+    close(fds[slot].fd);
+    fds[slot] = (struct pollfd){ .fd = -1 };
+    clients[slot] = (struct client){0};
+
+    if (notice[0] != '\0')
+        broadcast(fds, clients, slot, notice);
 }
 
 static int read_client(struct pollfd fds[], struct client clients[], int slot)
@@ -170,18 +230,23 @@ int main(void)
         continue;
 
     for (int i = 1; i <= MAX_CLIENTS; i++) {
-        if ((fds[i].revents & (POLLIN | POLLHUP| POLLERR)) &&
-            read_client(fds, clients, i) == -1) {
-                printf("Client disconnected (fd=%d)\n", fds[i].fd);
-                close(fds[i].fd);
-                fds[i].fd = -1;
-                if (clients[i].username[0] != '\0') {
-                    char notice[MAX_TEXT];
-                    snprintf(notice, sizeof(notice), "%.*s left",
-                            MAX_TEXT - (int)sizeof(" left"), clients[i].username);
-                    broadcast(fds, clients, i, notice);
-}
+        if (fds[i].fd == -1)
+            continue;
+
+        short events = fds[i].revents;
+
+        if (events & POLLIN) {
+            if (read_client(fds, clients, i) == -1)
+                disconnect_client(fds, clients, i);
+        } else if (events & (POLLHUP | POLLERR)) {
+            disconnect_client(fds, clients, i);
         }
+
+        if (fds[i].fd != -1 && (events & POLLOUT) &&
+            !(events & (POLLHUP | POLLERR))) {
+            if (send_pending(&fds[i], &clients[i]) == -1)
+                disconnect_client(fds, clients, i);
+}
     }
 
     if (!(fds[0].revents & POLLIN))
