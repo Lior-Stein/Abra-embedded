@@ -10,8 +10,15 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <mqueue.h>
+#include <time.h>
 
 #define MAX_RESTART_ATTEMPTS 3U
+#define RESTART_DELAY_SECONDS 1
+
+typedef struct {
+    unsigned int attempts;
+    struct timespec next_attempt;
+} RestartState;
 
 extern char **environ;
 static mqd_t mem_queue = (mqd_t)-1;
@@ -175,17 +182,33 @@ static int check_sensor_exit(pid_t *pid, const char *name)
 }
 
 static int recover_sensor(pid_t *pid, const char *name, char *path,
-                          unsigned int *attempts)
+                          RestartState *restart)
 {
     if (check_sensor_exit(pid, name) < 0)
         return -1;
 
-    if (stop_requested || *pid > 0 || *attempts >= MAX_RESTART_ATTEMPTS)
+    if (stop_requested || *pid > 0 ||
+        restart->attempts >= MAX_RESTART_ATTEMPTS)
         return 0;
 
-    ++(*attempts);
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
+        perror("clock_gettime");
+        return -1;
+    }
+
+    if (restart->attempts > 0 &&
+        (now.tv_sec < restart->next_attempt.tv_sec ||
+         (now.tv_sec == restart->next_attempt.tv_sec &&
+          now.tv_nsec < restart->next_attempt.tv_nsec)))
+        return 0;
+
+    restart->next_attempt = now;
+    restart->next_attempt.tv_sec += RESTART_DELAY_SECONDS;
+
+    ++restart->attempts;
     fprintf(stderr, "%s: restart attempt %u/%u\n",
-            name, *attempts, MAX_RESTART_ATTEMPTS);
+            name, restart->attempts, MAX_RESTART_ATTEMPTS);
 
     *pid = spawn_sensor(path);
     return 0;
@@ -193,22 +216,24 @@ static int recover_sensor(pid_t *pid, const char *name, char *path,
 
 int processing(void)
 {
-    unsigned int mem_attempts = 0;
-    unsigned int cpu_attempts = 0;
-    unsigned int proc_attempts = 0;
+    RestartState mem_restart = {0};
+    RestartState cpu_restart = {0};
+    RestartState proc_restart = {0};
 
-    while(!stop_requested){
-
-        if (recover_sensor(&mem_pid, "mem_sensor", "./bin/mem_sensor", &mem_attempts) < 0 ||
-            recover_sensor(&cpu_pid, "cpu_sensor", "./bin/cpu_sensor", &cpu_attempts) < 0 ||
-            recover_sensor(&proc_pid, "proc_sensor", "./bin/proc_sensor", &proc_attempts) < 0)
+    while (!stop_requested) {
+        if (recover_sensor(&mem_pid, "mem_sensor", "./bin/mem_sensor",
+                           &mem_restart) < 0 ||
+            recover_sensor(&cpu_pid, "cpu_sensor", "./bin/cpu_sensor",
+                           &cpu_restart) < 0 ||
+            recover_sensor(&proc_pid, "proc_sensor", "./bin/proc_sensor",
+                           &proc_restart) < 0)
             break;
-        
+
         if (!stop_requested &&
             mem_pid <= 0 && cpu_pid <= 0 && proc_pid <= 0 &&
-            mem_attempts >= MAX_RESTART_ATTEMPTS &&
-            cpu_attempts >= MAX_RESTART_ATTEMPTS &&
-            proc_attempts >= MAX_RESTART_ATTEMPTS) {
+            mem_restart.attempts >= MAX_RESTART_ATTEMPTS &&
+            cpu_restart.attempts >= MAX_RESTART_ATTEMPTS &&
+            proc_restart.attempts >= MAX_RESTART_ATTEMPTS) {
             fprintf(stderr, "All sensors are down. Restart attempts exhausted.\n");
             return 1;
         }
