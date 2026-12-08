@@ -58,9 +58,15 @@ static int send_pending(struct pollfd *pfd, struct client *client)
 static void broadcast(struct pollfd fds[], struct client clients[],
                       int sender, const char *text)
 {
-    int length = (int)strlen(text) + 1;
-    if (length > MAX_BROADCAST)
+    size_t text_len = strnlen(text, MAX_BROADCAST);
+    if (text_len == MAX_BROADCAST) {
+        fprintf(stderr, "Broadcast skipped: text exceeds %d bytes\n",
+                MAX_BROADCAST - 1);
         return;
+    }
+
+    int length = (int)text_len + 1;
+
 
     char frame[sizeof(int) + MAX_BROADCAST];
     size_t frame_size = sizeof(length) + (size_t)length;
@@ -145,7 +151,7 @@ static int read_client(struct pollfd fds[], struct client clients[], int slot)
             if (text[0] == '\0')
                 return -1;
 
-            strcpy(client->username, text);
+            snprintf(client->username, sizeof(client->username), "%s", text);
             printf("Registered: %s\n", client->username);
 
             char notice[MAX_TEXT];
